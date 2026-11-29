@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { parse } from "node:url";
 import next from "next";
 import { WebSocketServer } from "ws";
-import { getUserFromSession } from "@/lib/auth/session";
+import { getSessionFromToken, getUserFromSession } from "@/lib/auth/session";
 import { getSessionTokenFromRequest } from "@/lib/realtime/utils";
 import { processInboundMessage } from "@/lib/email/inbound";
 import { processAgentDraftJob } from "@/lib/agent/jobs/utils";
@@ -17,6 +17,7 @@ import { isImportJobMessage, isInboundQueueMessage, isWebhookRetryMessage } from
 import { createNodeRuntime } from "./runtime/env";
 import { isRealtimeOriginAllowed } from "./runtime/realtime-origin";
 import { serveFetch } from "./runtime/fetch-adapter";
+import { installPublicFetch } from "./runtime/public-fetch";
 import { applyMigrations } from "./runtime/migrate";
 import { startScheduler } from "./runtime/scheduler";
 import { startSmtpListener } from "./runtime/smtp";
@@ -30,6 +31,7 @@ async function main() {
 	const port = Number(process.env.PORT ?? 3000);
 	const host = process.env.HOST ?? "0.0.0.0";
 	const dev = process.env.NODE_ENV !== "production";
+	installPublicFetch();
 	const runtime = createNodeRuntime();
 	const { env } = runtime;
 	globalThis.__mailflareNodeEnv = env;
@@ -110,13 +112,13 @@ async function main() {
 		}
 		const cookie = request.headers.cookie ?? "";
 		const token = getSessionTokenFromRequest(new Request("http://localhost/", { headers: { cookie } }));
-		void getUserFromSession(env, token).then((user) => {
-			if (!user || user.disabled) {
+		void Promise.all([getUserFromSession(env, token), getSessionFromToken(env, token)]).then(([user, session]) => {
+			if (!user || !session || user.disabled || user.deletedAt) {
 				socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
 				socket.destroy();
 				return;
 			}
-			wss.handleUpgrade(request, socket, head, (ws) => runtime.realtime.attach(user.id, ws));
+			wss.handleUpgrade(request, socket, head, (ws) => runtime.realtime.attach(user.id, ws, session.id));
 		}).catch((error) => {
 			// A failed session lookup must not leave the socket hanging.
 			console.error("Realtime session lookup failed", error);
