@@ -1,4 +1,5 @@
 "use client";
+import { AppSlot } from "@/plugins/app-pages";
 import { alertDialog, confirmDestructive } from "@/components/ui/confirm-dialog";
 
 import Link from "next/link";
@@ -55,7 +56,7 @@ function AccountAvatar({
 	onAvatarError,
 }: AccountAvatarProps) {
 	const { t } = useLanguage();
-	const sizeClass = size === "large" ? "h-16 w-16 text-xl" : "h-10 w-10 text-sm";
+	const sizeClass = size === "large" ? "h-16 w-16 text-xl" : "h-8 w-8 text-sm";
 	const iconClass = size === "large" ? "h-7 w-7" : "h-5 w-5";
 	const [imageFailed, setImageFailed] = useState(false);
 	const [prevImage, setPrevImage] = useState({ avatarUrl, hasAvatar });
@@ -141,7 +142,7 @@ function MailboxAccountRow({ mailbox, unread, avatarUrl, onSelect }: MailboxAcco
 	);
 }
 
-export function MailboxSelector({ initialUser }: MailboxSelectorProps = {}) {
+export function MailboxSelector({ initialUser, hideApps }: MailboxSelectorProps = {}) {
 	const { t } = useLanguage();
 	const { selectedMailbox, setSelectedMailbox, mailboxes, isLoading } = useSelectedMailbox();
 	const pathname = usePathname();
@@ -295,7 +296,8 @@ export function MailboxSelector({ initialUser }: MailboxSelectorProps = {}) {
 
 	return (
 		<div className="flex items-center gap-1">
-		<AppsMenu user={user} />
+		<AppSlot app="email-client" name="inbox-sync" mailboxId={selectedMailbox?.id ?? null} />
+		{!hideApps && <AppsMenu user={user} />}
 		<div ref={ref} className="relative">
 			{hydrated ? (
 				<button

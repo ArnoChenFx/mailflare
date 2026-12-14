@@ -1,6 +1,6 @@
 # Apps and plugins
 
-Mailflare is made of **apps** (Email, Calendar, Booking, Drive, Contacts, Calls) and **plugins** (mail providers, database and storage drivers, read receipts). An administrator can switch an app off without breaking the others.
+Mailflare is made of **apps** (Email, Calendar, Booking, Drive, Contacts, Calls) and **plugins** (mail providers, database and storage drivers, read receipts). An administrator can switch an app off without breaking the others. Each lives in its own repository (`coworkinc/plugin-<id>`) and is downloaded when Mailflare is built; see [Releasing a plugin](releasing-a-plugin.md).
 
 ## Admin → Plugins
 
@@ -35,7 +35,7 @@ With the Email app **off**:
 
 ## Where people land after sign-in
 
-The inbox when Email is on for the account; otherwise the first app that is on for it, in menu order; otherwise a small page that says no app is available and offers sign out. The installed web app opens `/` and follows the same rule.
+`"entry"` in `mailflare.config.json` names the app to open first (default `"app-email"`; a change needs a redeploy). When that app is off for the account: the inbox when Email is on; otherwise the first app that is on for it, in menu order; otherwise a small page that says no app is available and offers sign out. The installed web app opens `/` and follows the same rule.
 
 ## Booking without Calendar
 

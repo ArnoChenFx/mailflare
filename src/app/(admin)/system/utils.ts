@@ -15,7 +15,7 @@ export async function checkForUpdates(): Promise<SystemOverview> {
 	return parse(await fetch("/api/admin/system", { method: "POST" }));
 }
 
-export const STATUS_VARIANT = { ok: "success", warning: "warning", missing: "default" } as const;
+export const STATUS_VARIANT = { ok: "success", warning: "warning", missing: "default", invalid: "warning" } as const;
 
 export const KIND_ORDER = ["app", "feature", "provider", "database"] as const;
 
@@ -26,4 +26,10 @@ export async function chooseRelease(input: { id: string; version: string; decisi
 	const response = await fetch("/api/admin/system/releases", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) });
 	if (!response.ok) throw requestError((await response.json().catch(() => ({}))) as { error?: unknown }, `HTTP ${response.status}`);
 	return (await response.json()) as ReleaseResult;
+}
+
+/** Reads a plugin's older releases, so the page can offer to go back. */
+export async function loadOlderReleases(id: string): Promise<void> {
+	const response = await fetch("/api/admin/system/releases", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id }) });
+	if (!response.ok) throw requestError((await response.json().catch(() => ({}))) as { error?: unknown }, `HTTP ${response.status}`);
 }

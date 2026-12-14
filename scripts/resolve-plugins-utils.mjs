@@ -48,24 +48,48 @@ const stringList = (value, what) => {
 /** The GitHub account that holds the plugins `mailflare.config.json` names without an owner. */
 export const PLUGIN_ORGANIZATION = "coworkinc";
 
+/** Official plugins live in `plugin-<id>` of the main organization; others name theirs `coworkinc-<id>` by convention. */
+export const OFFICIAL_REPOSITORY_PREFIX = "plugin-";
+export const COMMUNITY_REPOSITORY_PREFIX = "coworkinc-";
+
+/**
+ * The plugins every build downloads (the list picks which are built), and the version used for a name listed without one (the first shape
+ * of the file).  Change a version here with each plugin release
+ * this Mailflare should ship.
+ */
+export const DEFAULT_PLUGINS = Object.fromEntries([
+	"app-booking", "app-calendar", "app-calls", "app-contacts", "app-drive", "app-email", "app-launcher", "calls-cloudflare", "calls-jitsi",
+	"db-d1", "db-libsql", "db-mysql", "db-neon", "db-pglite", "db-planetscale", "db-postgres", "db-postgres-js",
+	"email-cloudflare", "email-imap", "email-notes", "email-resend", "email-ses", "email-smtp", "email-unified-inbox", "storage-r2",
+].map((id) => [id, "1.0.0"]).concat([["email-tracking", "1.0.1"]]));
+
+/** Plugins that changed their id: a list written before still names the old one. Same as `RENAMED_PLUGINS` in src/lib/plugins/list-utils.ts. */
+export const RENAMED_PLUGINS = { tracking: "email-tracking" };
+
 const PLUGIN_KEY = /^(?:([\w.-]+)\/)?([a-z0-9][a-z0-9-]*)$/;
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[\w.]+)?$/;
 
 /**
- * One entry of `plugins`: `"<name>": "<version>"` is the repository `<name>` of the main organization,
- * `"<owner>/<name>": "<version>"` is the repository `<name>` of that GitHub account. The plugin id is `<name>`.
+ * One entry of `plugins`: `"<id>": "<version>"` is the repository `plugin-<id>` of the main organization,
+ * `"<owner>/<name>": "<version>"` is the repository `<name>` of that GitHub account, whose plugin id is `<name>`
+ * without the conventional `coworkinc-`.
  */
 export function listEntry(key, version, organization = PLUGIN_ORGANIZATION) {
 	const match = PLUGIN_KEY.exec(key);
 	if (!match) throw new Error(`plugins: "${key}" is not a plugin name (use name or owner/name)`);
 	if (typeof version !== "string" || !EXACT_VERSION.test(version)) throw new Error(`plugins.${key} must be one exact version such as 1.2.3`);
-	return { key, id: match[2], owner: match[1] ?? null, repo: `${match[1] ?? organization}/${match[2]}`, version };
+	const [, owner = null, name] = match;
+	const prefix = !owner || owner === organization ? OFFICIAL_REPOSITORY_PREFIX : COMMUNITY_REPOSITORY_PREFIX;
+	const id = owner && name.startsWith(prefix) ? name.slice(prefix.length) : name;
+	return { key, id, owner, repo: owner ? key : officialRepository(name, organization), version };
 }
+
+export const officialRepository = (id, organization = PLUGIN_ORGANIZATION) => `${organization}/${OFFICIAL_REPOSITORY_PREFIX}${id}`;
 
 /**
  * `mailflare.config.json`: `{ "plugins": { "<name>": "1.2.3" } }`, each plugin at one exact version (empty or
- * missing: every plugin Mailflare ships, at the version it ships). Returns the plugin ids (`plugins`) and the entries.
- * The first shape, a list of ids without versions, is still read: each plugin at the version Mailflare ships.
+ * missing: the plugins of `DEFAULT_PLUGINS`). Returns the plugin ids (`plugins`) and the entries.
+ * The first shape, a list of ids without versions, is still read: each plugin at its default version.
  */
 export function parseListFile(text, organization = PLUGIN_ORGANIZATION) {
 	const data = JSON.parse(text);
@@ -73,33 +97,42 @@ export function parseListFile(text, organization = PLUGIN_ORGANIZATION) {
 	const value = data.plugins;
 	let entries;
 	if (value === undefined) entries = [];
-	else if (Array.isArray(value)) entries = stringList(value, "plugins").map((id) => ({ key: id, id, owner: null, repo: null, version: null }));
-	else if (value && typeof value === "object") entries = Object.entries(value).map(([key, version]) => listEntry(key, version, organization));
+	else if (Array.isArray(value)) entries = stringList(value, "plugins").map((old) => RENAMED_PLUGINS[old] ?? old).map((id) => ({ key: id, id, owner: null, repo: null, version: null }));
+	else if (value && typeof value === "object") entries = Object.entries(value).map(([key, version]) => {
+		const renamed = RENAMED_PLUGINS[key];
+		// The old version was released under the old id only, so a renamed plugin takes its default version.
+		return renamed ? listEntry(renamed, DEFAULT_PLUGINS[renamed], organization) : listEntry(key, version, organization);
+	});
 	else throw new Error("plugins must map each plugin to its version, for example { \"app-email\": \"1.0.0\" }");
 	const seen = new Set();
 	for (const entry of entries) {
 		if (seen.has(entry.id)) throw new Error(`plugins names ${entry.id} twice`);
 		seen.add(entry.id);
 	}
-	return { plugins: entries.map((entry) => entry.id), entries };
+	// `entry`: the app an account opens first. A wrong type is ignored here and reported by the resolver.
+	const entry = typeof data.entry === "string" ? { entry: data.entry } : {};
+	return { plugins: entries.map((entry) => entry.id), entries, ...entry };
 }
 
 /**
- * Which plugins the build downloads: every listed plugin Mailflare does not ship in `packages/`. A shipped plugin is
- * used from `packages/`, so the list must name it at the shipped version and without an owner: two copies of one
- * plugin cannot be installed side by side. `bundled` maps the shipped plugin ids to their versions.
+ * Which plugins the build downloads: the default ones and every other listed plugin; a listed version wins over the
+ * default one. A plugin that is your own checkout in `packages/` (`local`: ids to versions) is not downloaded, so the list
+ * must name it at the checkout's version and without an owner: two copies of one plugin cannot be installed side by side.
  */
-export function pluginDownloads(entries, bundled) {
+export function pluginDownloads(entries, local, defaults = DEFAULT_PLUGINS, organization = PLUGIN_ORGANIZATION) {
 	const downloads = {};
-	for (const entry of entries) {
-		if (!entry.version) continue;
-		const shipped = bundled.get(entry.id);
-		if (shipped !== undefined) {
-			if (entry.owner) throw new Error(`mailflare.config.json takes ${entry.id} from ${entry.repo}, but this Mailflare already has ${entry.id} built in; list it as "${entry.id}"`);
-			if (shipped !== entry.version) throw new Error(`mailflare.config.json asks for ${entry.id} ${entry.version}, but this Mailflare has ${entry.id} ${shipped} built in; set it to "${shipped}", or update Mailflare to a release that has ${entry.version}`);
+	// Every default plugin is downloaded too, so one the list leaves out can still be installed; the list picks what is built.
+	const named = new Set(entries.map((entry) => entry.id));
+	const listed = [...entries, ...Object.entries(defaults).filter(([id]) => !named.has(id)).map(([id, version]) => listEntry(id, version, organization))];
+	for (const entry of listed) {
+		const checkout = local.get(entry.id);
+		if (checkout !== undefined) {
+			if (entry.owner) throw new Error(`mailflare.config.json takes ${entry.id} from ${entry.repo}, but packages/plugin-${entry.id} is your own checkout; list it as "${entry.id}"`);
+			if (entry.version && checkout !== entry.version) throw new Error(`mailflare.config.json asks for ${entry.id} ${entry.version}, but your checkout in packages/plugin-${entry.id} is ${checkout}; set it to "${checkout}", or check out ${entry.version} there`);
 			continue;
 		}
-		downloads[entry.id] = { repo: entry.repo, version: entry.version };
+		const version = entry.version ?? defaults[entry.id];
+		if (version) downloads[entry.id] = { repo: entry.repo ?? officialRepository(entry.id, organization), version };
 	}
 	return downloads;
 }
@@ -148,7 +181,8 @@ export function validateApps(catalog) {
 	for (const plugin of apps) {
 		const { app, id } = plugin;
 		if (typeof app.href !== "string" || !app.href.startsWith("/")) throw new Error(`App ${id}: href must be an address starting with "/"`);
-		if (typeof app.labelKey !== "string" || typeof app.icon !== "string" || typeof app.order !== "number") throw new Error(`App ${id}: labelKey, icon and order are required`);
+		if (typeof app.labelKey !== "string" || typeof app.order !== "number") throw new Error(`App ${id}: labelKey and order are required`);
+		if (app.icon !== undefined && typeof app.icon !== "string") throw new Error(`App ${id}: icon must be a file in its package or an https address`);
 		claim("page", app.href, id);
 		for (const page of app.pages ?? []) {
 			if (!page.startsWith("/")) throw new Error(`App ${id}: page "${page}" must start with "/"`);

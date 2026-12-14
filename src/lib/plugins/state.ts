@@ -1,25 +1,39 @@
 import { getDb } from "@/db";
 import { pluginStates } from "@/db/schema";
 import { isMissingTableError } from "@/lib/database-errors";
-import catalogJson from "@/plugins/catalog.json";
-import type { PluginCatalog } from "./list-types";
-import { enabledByDefault } from "./list-utils";
+import { plugins } from "@/plugins/generated";
+import { RENAMED_PLUGINS } from "./list-utils";
 import type { PluginState } from "./types";
 
 const CACHE_MS = 15_000;
-const defaults = new Map((catalogJson as unknown as PluginCatalog).available.map((plugin) => [plugin.id, enabledByDefault(plugin)]));
 
-/**
- * Whether a plugin is on: the admin's saved choice, else its default. A plugin that is in a build but was never
- * switched on stays off, so new apps arrive off even in a `full` build.
- */
+/** Whether a plugin is on: the admin's saved choice, else on. Everything in a build starts on. */
 export function isEnabledIn(states: Map<string, PluginState>, id: string): boolean {
-	return states.get(id)?.enabled ?? defaults.get(id) ?? true;
+	return states.get(id)?.enabled ?? true;
 }
 // Per process or isolate, keyed by binding so tests and multiple databases never share answers.
 const cache = new WeakMap<object, { at: number; states: Map<string, PluginState> }>();
 
-/** Saved plugin states. A database without the table means every plugin has its default. */
+/** Why this plugin cannot run with the settings at hand; null when it can, or when it does not say. */
+export function configErrorOf(env: CloudflareEnv, id: string): string | null {
+	const plugin = plugins.find((candidate) => candidate.id === id);
+	if (!plugin?.configError) return null;
+	const values = env as unknown as Record<string, unknown>;
+	return plugin.configError(Object.fromEntries((plugin.env ?? []).map((name) => [name, typeof values[name] === "string" ? (values[name] as string) : undefined])));
+}
+
+/** A plugin with incomplete settings counts as off, whatever is saved. */
+function blockIncomplete(env: CloudflareEnv, states: Map<string, PluginState>): Map<string, PluginState> {
+	for (const plugin of plugins) {
+		const reason = isEnabledIn(states, plugin.id) ? configErrorOf(env, plugin.id) : null;
+		if (!reason) continue;
+		const saved = states.get(plugin.id) ?? { installedVersion: null, choice: null };
+		states.set(plugin.id, { ...saved, enabled: false, blocked: reason });
+	}
+	return states;
+}
+
+/** Saved plugin states, with incomplete plugins off. A database without the table means every other plugin is on. */
 export async function getPluginStates(env: CloudflareEnv): Promise<Map<string, PluginState>> {
 	const cached = cache.get(env.DB);
 	if (cached && Date.now() - cached.at < CACHE_MS) return cached.states;
@@ -27,16 +41,21 @@ export async function getPluginStates(env: CloudflareEnv): Promise<Map<string, P
 	try {
 		const rows = await getDb(env).select().from(pluginStates);
 		states = new Map(rows.map((row) => [row.pluginId, { enabled: row.enabled, installedVersion: row.installedVersion, choice: row.choice }]));
+		// A choice saved under a plugin's old id still counts until one is saved under the new id.
+		for (const [old, id] of Object.entries(RENAMED_PLUGINS)) {
+			const saved = states.get(old);
+			if (saved && !states.has(id)) states.set(id, saved);
+		}
 	} catch (error) {
 		if (!isMissingTableError(error)) console.error("Reading plugin states failed", error);
 	}
+	blockIncomplete(env, states);
 	cache.set(env.DB, { at: Date.now(), states });
 	return states;
 }
 
 export async function savePluginState(env: CloudflareEnv, pluginId: string, patch: Partial<typeof pluginStates.$inferInsert>): Promise<void> {
-	// A first row must not switch on something that is off by default (the column default is on).
-	const values = { enabled: defaults.get(pluginId) ?? true, ...patch, pluginId, updatedAt: new Date() };
+	const values = { enabled: true, ...patch, pluginId, updatedAt: new Date() };
 	await getDb(env).insert(pluginStates).values(values).onConflictDoUpdate({ target: pluginStates.pluginId, set: { ...patch, updatedAt: values.updatedAt } });
 	cache.delete(env.DB);
 }
