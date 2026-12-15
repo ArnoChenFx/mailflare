@@ -8,7 +8,6 @@
 		"db-d1": "1.0.0",
 		"email-cloudflare": "1.0.0",
 		"email-resend": "1.0.0",
-		"email-tracking": "1.0.1",
 		"storage-r2": "1.0.0"
 	}
 }
