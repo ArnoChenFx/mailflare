@@ -4,8 +4,13 @@ export type { DomainPlatform };
 
 export type ProviderCopy = { titleKey: import("@/lib/i18n/types").TranslationKey; descriptionKey: import("@/lib/i18n/types").TranslationKey };
 
-export type SendingProvider = "none" | "cloudflare" | "resend" | "ses" | "smtp";
-export type ReceivingProvider = "none" | "cloudflare" | "resend" | "ses" | "imap";
+/** `none`, a provider that ships with Mailflare (cloudflare, resend, ses, smtp), or the id of a connector plugin. */
+export type SendingProvider = string;
+/** `none`, a provider that ships with Mailflare (cloudflare, resend, ses, imap), or the id of a connector plugin. */
+export type ReceivingProvider = string;
+
+/** A mail provider the build offers, from `GET /api/mail-providers`. */
+export type MailProviderInfo = { id: string; name: string; description: string | null; sends: boolean; receives: boolean; builtin: boolean };
 
 export type Domain = {
 	id: string;
@@ -18,8 +23,12 @@ export type Domain = {
 	receivingProvider: ReceivingProvider;
 	zoneId: string;
 	isPrimary?: boolean;
+	/** Added by a user's "Send as" address: the domain only sends, nothing receives for it here. */
+	sendAs?: boolean;
 	/** Added with DNS skipped: the Cloudflare zone is attached on first setup. */
 	dnsSkipped?: boolean;
+	/** The admin chose "Ignore check": the inbox reminder stays quiet for this domain. */
+	dnsCheckIgnored?: boolean;
 	/** Set while the domain waits to be removed. */
 	pendingDeletion?: import("@/lib/domains/deletion-types").PendingDomainDeletion | null;
 };
@@ -118,6 +127,7 @@ export type DomainItemCardProps = {
 	removing: boolean;
 	onRemove: (domain: Domain) => void;
 	onKeep: (domain: Domain) => void;
+	onIgnoreCheck: (domain: Domain, ignored: boolean) => void;
 	onToggleDns: (id: string) => void;
 	onRecheckDns: (id: string) => void;
 	/** Same recheck, awaited by the button inside the details. */

@@ -1,4 +1,6 @@
 /** Pure rules for choosing which plugins a build includes (implementations/PLUGINS.md §4 and §10). */
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
 
 export const PRESETS = ["minimal", "full", "legacy"];
 
@@ -53,17 +55,21 @@ export const OFFICIAL_REPOSITORY_PREFIX = "plugin-";
 export const COMMUNITY_REPOSITORY_PREFIX = "coworkinc-";
 
 /**
- * The plugins every build downloads (the list picks which are built), and the version used for a name listed without one (the first shape
- * of the file).  Change a version here with each plugin release
- * this Mailflare should ship.
+ * The starter set: what an installation with no plugin list builds, and the version used for a name listed without
+ * one (the first shape of the file). An installation with a list downloads only the plugins that list names (plus what
+ * `requiredDownloads` says its environment cannot do without). Change a version here with each plugin release this
+ * Mailflare should ship.
  */
 export const DEFAULT_PLUGINS = Object.fromEntries([
-	"app-booking", "app-calendar", "app-calls", "app-contacts", "app-drive", "app-email", "app-launcher", "calls-cloudflare", "calls-jitsi",
+	"app-booking", "app-calendar", "app-calls", "app-contacts", "app-drive", "app-email", "app-launcher", "calls-cloudflare", "calls-jitsi", "email-client",
 	"db-d1", "db-libsql", "db-mysql", "db-neon", "db-pglite", "db-planetscale", "db-postgres", "db-postgres-js",
 	"email-cloudflare", "email-imap", "email-notes", "email-resend", "email-ses", "email-smtp", "email-unified-inbox", "storage-r2",
 ].map((id) => [id, "1.0.0"]).concat([["email-tracking", "1.0.1"]]));
 
-/** Plugins that changed their id: a list written before still names the old one. Same as `RENAMED_PLUGINS` in src/lib/plugins/list-utils.ts. */
+/**
+ * Plugins that changed their id before plugins carried `mailflare.oldNames`: a list written then still names the old
+ * one. New renames are declared by the plugin itself (`oldNames`), never added here. Same as `RENAMED_PLUGINS` in src/lib/plugins/list-utils.ts.
+ */
 export const RENAMED_PLUGINS = { tracking: "email-tracking" };
 
 const PLUGIN_KEY = /^(?:([\w.-]+)\/)?([a-z0-9][a-z0-9-]*)$/;
@@ -115,15 +121,19 @@ export function parseListFile(text, organization = PLUGIN_ORGANIZATION) {
 }
 
 /**
- * Which plugins the build downloads: the default ones and every other listed plugin; a listed version wins over the
- * default one. A plugin that is your own checkout in `packages/` (`local`: ids to versions) is not downloaded, so the list
- * must name it at the checkout's version and without an owner: two copies of one plugin cannot be installed side by side.
+ * Which plugins the build downloads: the ones the list names (each at its listed version), the whole starter set, and
+ * `required` ids the environment cannot do without. The list decides what is BUILT, not what is downloaded: the
+ * catalog must keep knowing the starter plugins so that their tables stay known to backups and "Remove data" after
+ * they are taken out of the list. A plugin that is your own checkout in `packages/` (`local`: ids to versions) is
+ * not downloaded, so the list must name it at the checkout's version and without an owner: two copies of one plugin
+ * cannot be installed side by side.
  */
-export function pluginDownloads(entries, local, defaults = DEFAULT_PLUGINS, organization = PLUGIN_ORGANIZATION) {
+export function pluginDownloads(entries, local, defaults = DEFAULT_PLUGINS, organization = PLUGIN_ORGANIZATION, required = []) {
 	const downloads = {};
-	// Every default plugin is downloaded too, so one the list leaves out can still be installed; the list picks what is built.
 	const named = new Set(entries.map((entry) => entry.id));
-	const listed = [...entries, ...Object.entries(defaults).filter(([id]) => !named.has(id)).map(([id, version]) => listEntry(id, version, organization))];
+	const starter = Object.entries(defaults).filter(([id]) => !named.has(id)).map(([id, version]) => listEntry(id, version, organization));
+	const extra = required.filter((id) => !named.has(id) && !(id in defaults) && defaults[id]).map((id) => listEntry(id, defaults[id], organization));
+	const listed = [...entries, ...starter, ...extra];
 	for (const entry of listed) {
 		const checkout = local.get(entry.id);
 		if (checkout !== undefined) {
@@ -135,6 +145,44 @@ export function pluginDownloads(entries, local, defaults = DEFAULT_PLUGINS, orga
 		if (version) downloads[entry.id] = { repo: entry.repo ?? officialRepository(entry.id, organization), version };
 	}
 	return downloads;
+}
+
+/**
+ * Plugin ids the build environment needs besides the list, found without loading any code: `db-d1` unless a database
+ * is named by `DATABASE_URL` / `DATABASE_DRIVER`, and the storage `storageRequired` names. A connector for a named
+ * database is not guessed: `requiredPluginProblems` stops the build with its name when it is missing.
+ */
+export function requiredDownloads(env) {
+	const external = !!(env.DATABASE_URL?.trim() || env.DATABASE_DRIVER?.trim());
+	return [...(external ? [] : ["db-d1"]), ...[storageRequired(env)].filter(Boolean)];
+}
+
+/** What a build needs that its catalog lacks, as readable problems (empty when nothing is missing). `needed` are plugin ids. */
+export function requiredPluginProblems(catalog, needed, drivers = []) {
+	const have = new Set(catalog.map((plugin) => plugin.id));
+	return [
+		...needed.filter((id) => !have.has(id)).map((id) => `This build needs the plugin "${id}"; add it to "plugins" in mailflare.config.json`),
+		...drivers.filter((driver) => !catalog.some((plugin) => plugin.driver === driver)).map((driver) => `DATABASE_DRIVER "${driver}" needs a database connector plugin that provides it (for example db-postgres); add it to "plugins" in mailflare.config.json`),
+	];
+}
+
+/** Old name to current id, over a catalog (`oldNames` in each plugin's manifest). */
+export function oldNameMap(catalog) {
+	const map = new Map();
+	for (const plugin of catalog) for (const name of plugin.oldNames ?? []) {
+		if (catalog.some((other) => other.id === name)) throw new Error(`Plugin ${plugin.id} lists "${name}" as an old name, but "${name}" is a plugin of its own`);
+		if (map.has(name) && map.get(name) !== plugin.id) throw new Error(`Plugins ${map.get(name)} and ${plugin.id} both claim the old name "${name}"`);
+		map.set(name, plugin.id);
+	}
+	return map;
+}
+
+/** The catalog with every `requires` / `uses` that names an old id naming the current one, so a dependent plugin need not release at once. */
+export function renameDependencies(catalog) {
+	const renamed = oldNameMap(catalog);
+	if (!renamed.size) return catalog;
+	const rewrite = (value, what) => Object.fromEntries(Object.entries(dependencyMap(value, what)).map(([id, range]) => [renamed.get(id) ?? id, range]));
+	return catalog.map((plugin) => ({ ...plugin, requires: rewrite(plugin.requires, `${plugin.id} requires`), uses: rewrite(plugin.uses, `${plugin.id} uses`) }));
 }
 
 /** Downloads as `{ "<id>": { "repo": "owner/name", "version": "1.2.3" } }`, checked before anything is cloned. */
@@ -169,29 +217,148 @@ export function dependencyMap(value, what = "dependencies") {
 /** Paths and routes that belong to the system; no app may claim them. */
 export const RESERVED_ROUTES = ["auth", "admin", "plugins", "setup", "devices", "api-keys", "mobile", "internal", "queues", "domains", "accounts", "settings"];
 
-/** Every app names its entry address, label, icon and the routes it owns; two apps never claim the same one. */
+const pathSegments = (path) => path.split("/").filter(Boolean);
+const isDynamic = (segment) => segment.startsWith("[");
+const sameSegment = (a, b) => a === b || isDynamic(a) || isDynamic(b);
+/** Whether `inner` is `outer` or inside it, segment by segment. */
+const isInside = (outer, inner) => outer.length <= inner.length && outer.every((segment, index) => sameSegment(segment, inner[index]));
+
+const pagesOf = (plugin) => [plugin.app.href, ...(plugin.app.pages ?? [])];
+
+/**
+ * What stops two apps living side by side: the same page or route, a page inside another app's page, or a page whose
+ * first word is the first word of the other app's API routes (so /jmap cannot be a page while Email serves /jmap).
+ * An empty list means they fit.
+ */
+export function appPairProblems(a, b) {
+	const problems = [];
+	for (const pa of pagesOf(a)) {
+		for (const pb of pagesOf(b)) {
+			if (pa === pb) problems.push(`Apps ${a.id} and ${b.id} both claim the page "${pa}"`);
+			else if (isInside(pathSegments(pa), pathSegments(pb))) problems.push(`App ${b.id} claims the page "${pb}", which lies inside the page "${pa}" of app ${a.id}`);
+			else if (isInside(pathSegments(pb), pathSegments(pa))) problems.push(`App ${a.id} claims the page "${pa}", which lies inside the page "${pb}" of app ${b.id}`);
+		}
+	}
+	for (const ra of a.app.routes ?? []) {
+		for (const rb of b.app.routes ?? []) if (ra === rb) problems.push(`Apps ${a.id} and ${b.id} both claim the route "${ra}"`);
+	}
+	const crossed = (pageApp, routeApp) => {
+		for (const page of pagesOf(pageApp)) {
+			const word = pathSegments(page)[0];
+			for (const route of routeApp.app.routes ?? []) if (word && pathSegments(route)[0] === word) problems.push(`App ${pageApp.id} claims the page "${page}", but app ${routeApp.id} already uses "${word}" for its API routes`);
+		}
+	};
+	crossed(a, b);
+	crossed(b, a);
+	return [...new Set(problems)];
+}
+
+/**
+ * Every app names its entry address, a name (or a translation key) and the pages and routes it owns. Two apps never
+ * claim the same route or page, no page lies inside a page of another app (`app.pages` are address prefixes and the
+ * app owns everything below them), and no app's page has the name of another app's API routes.
+ */
 export function validateApps(catalog) {
 	const apps = catalog.filter((plugin) => plugin.kind === "app" && plugin.app);
-	const owners = new Map();
-	const claim = (kind, value, id) => {
-		const clash = owners.get(`${kind}:${value}`);
-		if (clash && clash !== id) throw new Error(`Apps ${clash} and ${id} both claim the ${kind} "${value}"`);
-		owners.set(`${kind}:${value}`, id);
-	};
 	for (const plugin of apps) {
 		const { app, id } = plugin;
 		if (typeof app.href !== "string" || !app.href.startsWith("/")) throw new Error(`App ${id}: href must be an address starting with "/"`);
-		if (typeof app.labelKey !== "string" || typeof app.order !== "number") throw new Error(`App ${id}: labelKey and order are required`);
+		if (app.labelKey !== undefined && typeof app.labelKey !== "string") throw new Error(`App ${id}: labelKey must be a translation key`);
+		if (app.labelKey === undefined && (typeof plugin.name !== "string" || !plugin.name.trim())) throw new Error(`App ${id}: it needs a name (the "name" of its mailflare block) or a labelKey`);
+		if (app.order !== undefined && typeof app.order !== "number") throw new Error(`App ${id}: order must be a number`);
 		if (app.icon !== undefined && typeof app.icon !== "string") throw new Error(`App ${id}: icon must be a file in its package or an https address`);
-		claim("page", app.href, id);
-		for (const page of app.pages ?? []) {
-			if (!page.startsWith("/")) throw new Error(`App ${id}: page "${page}" must start with "/"`);
-			claim("page", page, id);
+		for (const page of app.pages ?? []) if (!page.startsWith("/")) throw new Error(`App ${id}: page "${page}" must start with "/"`);
+		for (const route of app.routes ?? []) if (RESERVED_ROUTES.includes(route.split("/")[0])) throw new Error(`App ${id} claims the system route "${route}"`);
+	}
+	for (const [index, a] of apps.entries()) {
+		for (const b of apps.slice(index + 1)) {
+			const [problem] = appPairProblems(a, b);
+			if (problem) throw new Error(problem);
 		}
-		for (const route of app.routes ?? []) {
-			if (RESERVED_ROUTES.includes(route.split("/")[0])) throw new Error(`App ${id} claims the system route "${route}"`);
-			claim("route", route, id);
+	}
+}
+
+/** Files of `src/app` that hand an address over to an app: the thin entries of the official apps and the general entries every app can use. */
+const APP_ENTRY = /<AppPage\s+app="|appRoute\("|<AppCatchAll|dispatchAppRoute\(/;
+const METADATA_FILES = new Map([["manifest", "manifest.webmanifest"], ["robots", "robots.txt"], ["sitemap", "sitemap.xml"]]);
+
+/**
+ * What Mailflare itself serves: the pages and API routes in `src/app` that are not a thin entry of an app, and the
+ * files in `public`. Each is `{ segments, catchAll, file }`; `catchAll` means it answers everything below its address.
+ * `pages` is by browser address (API routes included, under "api"), `api` is by address below /api.
+ */
+export function scanCorePaths(root) {
+	const pages = [];
+	const api = [];
+	const base = join(root, "src", "app");
+	const walk = (directory, segments) => {
+		for (const name of readdirSync(directory).sort()) {
+			const path = join(directory, name);
+			if (statSync(path).isDirectory()) {
+				if (name.startsWith("_") || name.startsWith("@")) continue;
+				walk(path, /^\(.*\)$/.test(name) ? segments : [...segments, name]);
+				continue;
+			}
+			const stem = name.replace(/\.[a-z]+$/, "");
+			const metadata = segments.length === 0 && METADATA_FILES.get(stem);
+			if (!(stem === "page" || stem === "route" || metadata) || !/\.[cm]?[jt]sx?$/.test(name)) continue;
+			const source = readFileSync(path, "utf8");
+			if (APP_ENTRY.test(source)) continue;
+			// Code of Mailflare that belongs to one app (its handler names it when it checks the app) may lie inside that app's own folders.
+			const owner = /(?:appGate|isAppBuilt|isAppAvailable)\((?:[a-z]\w*, )?"([a-z0-9-]+)"/.exec(source)?.[1];
+			const own = metadata ? [metadata] : segments;
+			const cut = own.findIndex((segment) => /^\[\[?\.\.\./.test(segment));
+			const entry = { segments: cut === -1 ? own : own.slice(0, cut), catchAll: cut !== -1, file: relative(root, path), ...(owner ? { owner } : {}) };
+			pages.push(entry);
+			if (own[0] === "api" && stem === "route") api.push({ ...entry, segments: entry.segments.slice(1) });
 		}
+	};
+	if (existsSync(base)) walk(base, []);
+	const publicDirectory = join(root, "public");
+	if (existsSync(publicDirectory)) for (const name of readdirSync(publicDirectory)) pages.push({ segments: [name], catchAll: true, file: `public/${name}` });
+	return { pages, api };
+}
+
+/**
+ * A claimed address clashes with a core entry that lies inside it, or with a core catch-all that already answers it.
+ * For pages (`topLevel`) the first part of the address is Mailflare's too once it serves anything there (/settings/x, /admin/x).
+ */
+function clashesWith(claim, entries, id, topLevel = false, oldNames = []) {
+	return entries.filter((entry) => entry.owner !== id && !oldNames.includes(entry.owner)).find((entry) => isInside(claim, entry.segments) || (entry.catchAll && isInside(entry.segments, claim)) || (topLevel && entry.segments.length > 0 && claim.length > 0 && sameSegment(entry.segments[0], claim[0])));
+}
+
+/** What an app's addresses run into in what Mailflare serves itself (`core` comes from `scanCorePaths`). Empty when nothing. */
+export function coreAddressProblems(plugin, core) {
+	const { app, id } = plugin;
+	const problems = [];
+	for (const page of pagesOf(plugin)) {
+		const clash = clashesWith(pathSegments(page), core.pages, id, true, plugin.oldNames);
+		if (clash) problems.push(`App ${id} claims the page "${page}", which Mailflare already serves (${clash.file}); pick another address`);
+	}
+	for (const route of app.routes ?? []) {
+		const clash = clashesWith(pathSegments(route), core.api, id, false, plugin.oldNames);
+		if (clash) problems.push(`App ${id} claims the route "${route}", which Mailflare already serves (${clash.file}); pick another path`);
+	}
+	return problems;
+}
+
+/**
+ * Whether an app's addresses are free next to the apps already there and what Mailflare serves itself. First in, first
+ * served: `others` are the apps in the build, and the one being added is told what is taken. Empty when it fits.
+ */
+export function appAddressProblems(candidate, others, core) {
+	if (!candidate.app) return [];
+	return [...coreAddressProblems(candidate, core), ...others.filter((other) => other.app && other.id !== candidate.id).flatMap((other) => appPairProblems(other, candidate))];
+}
+
+/**
+ * The pages and routes of the apps in a build against what Mailflare serves itself, so an app cannot take over
+ * the login, the settings or an API of the system. `core` comes from `scanCorePaths`.
+ */
+export function validateAppPaths(catalog, core) {
+	for (const plugin of catalog.filter((candidate) => candidate.kind === "app" && candidate.app)) {
+		const [problem] = coreAddressProblems(plugin, core);
+		if (problem) throw new Error(problem);
 	}
 }
 
@@ -246,7 +413,7 @@ export function validateCatalog(catalog) {
 	for (const plugin of catalog) {
 		for (const needed of Object.keys(dependencyMap(plugin.requires, `${plugin.id} requires`))) {
 			const target = byId.get(needed);
-			if (!target) throw new Error(`Plugin ${plugin.id} requires ${needed}, which is not a known plugin`);
+			if (!target) throw new Error(`Plugin ${plugin.id} requires ${needed}, which is not a known plugin; add it to "plugins" in mailflare.config.json`);
 			if (plugin.kind === "app" && target.kind !== "app") throw new Error(`App ${plugin.id} requires the plugin ${needed}; an app may only require other apps`);
 		}
 	}
@@ -295,7 +462,7 @@ export function selectPlugins({ catalog, list, preset, coreVersion, required = [
 		const plugin = byId.get(id);
 		if (plugin.mailflare && !satisfies(coreVersion, plugin.mailflare)) throw new Error(`Plugin ${id} supports Mailflare ${plugin.mailflare}, not ${coreVersion}`);
 		for (const [needed, range] of Object.entries(dependencyMap(plugin.requires, `${id} requires`))) {
-			if (!selected.has(needed)) throw new Error(`Plugin ${id} requires ${needed}, which is not in this build`);
+			if (!selected.has(needed)) throw new Error(`Plugin ${id} requires ${needed}, which is not in this build; add it to "plugins" in mailflare.config.json`);
 			const have = byId.get(needed).version;
 			if (have && !satisfies(have, range)) throw new Error(`Plugin ${id} needs ${needed} ${range}; this build has ${have}`);
 		}
@@ -349,20 +516,24 @@ export function buildDatabaseDriver(env, resolve) {
 		// A driver without a URL is the Hyperdrive case.
 		if (env.DATABASE_DRIVER?.trim()) return resolve({ DATABASE_DRIVER: env.DATABASE_DRIVER, DATABASE_URL: "unset:" }).driver;
 	} catch (error) {
+		// A database plugin whose dialect the build cannot tell yet (no address at build time) still names the connector it needs.
+		if (typeof error?.driver === "string") return error.driver;
 		if (named) throw error;
 	}
 	return null;
 }
 
 /**
- * The storage connector the build cannot do without: `storage-r2` for a Worker build, unless B2 or S3 is named
- * at build time (their secrets are usually only set at runtime, so MAILFLARE_STORAGE says so). The self-hosted
+ * The storage connector the build cannot do without: `storage-r2` for a Worker build, unless another storage is
+ * named at build time (secrets are usually only set at runtime, so MAILFLARE_STORAGE says so; `r2` itself needs it). The self-hosted
  * and Vercel builds bring their own bucket and need no connector.
  */
 export function storageRequired(env) {
 	if (env.MAILFLARE_RUNTIME === "node" || env.MAILFLARE_RUNTIME === "vercel" || env.VERCEL) return null;
 	const named = env.MAILFLARE_STORAGE?.trim().toLowerCase();
-	if (named === "b2" || named === "s3") return null;
+	// A named storage is the only one used. R2 needs its connector; every other name is served by something else
+	// (B2, S3, or a storage plugin in the build, which fails at start-up when it is missing).
+	if (named) return named === "r2" ? "storage-r2" : null;
 	if (env.B2_BUCKET || env.S3_BUCKET) return null;
 	return "storage-r2";
 }

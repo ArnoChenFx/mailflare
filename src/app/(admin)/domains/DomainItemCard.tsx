@@ -1,3 +1,4 @@
+import { resolveAlias } from "@/lib/plugins/alias";
 import { Fragment } from "react";
 import { useLanguage } from "@/components/language-provider";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
@@ -15,6 +16,7 @@ import {
   ChevronRight,
   Globe2,
   MoreVertical,
+  EyeOff,
   RefreshCw,
   Star,
   Trash2,
@@ -22,6 +24,7 @@ import {
 import type { DomainItemCardProps } from "./types";
 import { defaultReceivingCopy } from "./platform-utils";
 import { useProviderChecks } from "./use-provider-checks";
+import { providerName, useMailProviders } from "./use-mail-providers";
 import { useVisibleApps } from "@/plugins/use-visible-apps";
 
 const menuItemClass = "flex cursor-pointer items-center gap-2 rounded-md px-3 py-2 text-neutral-700 outline-none hover:bg-neutral-100 focus:bg-neutral-100 data-[disabled]:pointer-events-none data-[disabled]:opacity-50";
@@ -54,6 +57,7 @@ export default function DomainItemCard({
   removing,
   onRemove,
   onKeep,
+  onIgnoreCheck,
   onToggleDns,
   onRecheckDns,
   onRecheckAll,
@@ -69,9 +73,13 @@ export default function DomainItemCard({
   const { t } = useLanguage();
   const auth = dns?.auth;
   const provider = useProviderChecks(item);
+  const providers = useMailProviders();
+  // Resend and SES have their own readiness checks; any other connector plugin is named by its connector.
+  const viaConnector = !["none", "cloudflare", "smtp", "resend", "ses"].includes(item.sendingProvider);
+  const nameOf = (id: string) => (id === "ses" ? "Amazon SES" : id === "resend" ? "Resend" : providerName(providers, id));
   // Without the Email app a domain is only a domain: no mail badges, checks or settings. Unknown counts as on.
   const apps = useVisibleApps();
-  const mailOff = apps !== null && !apps.some((app) => app.id === "app-email");
+  const mailOff = apps !== null && !apps.some((app) => app.id === resolveAlias("app-email"));
   // Off Workers, or on a manual zone, only the published MX says whether mail can arrive.
   const byMx = platform.runtime !== "cloudflare" || item.zoneId === "manual";
   const routingOk = byMx ? auth?.mx === "ok" : item.routingEnabled;
@@ -84,6 +92,10 @@ export default function DomainItemCard({
       ok: auth[record] === "ok",
     })) : []),
   ];
+
+  // Incomplete: not active, or any shown check failing. Only then is there something to ignore.
+  const incomplete = item.status !== "active" || rowChecks.some((check) => !check.ok);
+  const ignored = !!item.dnsCheckIgnored;
 
   return (
     <ListRow className="group relative flex-col items-stretch gap-3 max-md:rounded-none max-md:border-b max-md:border-neutral-100 max-md:px-0 max-md:py-4 max-md:last:border-b-0">
@@ -104,6 +116,7 @@ export default function DomainItemCard({
               {item.hostname}
             </span>
             {item.isPrimary && <Badge variant="outline" className="shrink-0 px-1.5 py-0">{t("domains.badge.primary")}</Badge>}
+            {item.sendAs && <Badge variant="secondary" className="shrink-0 px-1.5 py-0">{t("domains.badge.sendAs")}</Badge>}
           </div>
 
           {item.pendingDeletion && (
@@ -146,13 +159,13 @@ export default function DomainItemCard({
             ) : (
               <Badge variant={statusVariant(provider.receivingReady)} className="gap-1">
                 {provider.receivingReady !== null && <StatusIcon ok={provider.receivingReady} className="h-3 w-3" />}
-                {t("domains.badge.receivingVia", { provider: item.receivingProvider === "ses" ? "Amazon SES" : "Resend" })}
+                {t("domains.badge.receivingVia", { provider: nameOf(item.receivingProvider) })}
               </Badge>
             )}
-            {mailOff ? null : item.sendingProvider === "resend" || item.sendingProvider === "ses" ? (
+            {mailOff ? null : item.sendingProvider === "resend" || item.sendingProvider === "ses" || viaConnector ? (
               <Badge variant={statusVariant(provider.sendingReady)} className="gap-1">
                 {provider.sendingReady !== null && <StatusIcon ok={provider.sendingReady} className="h-3 w-3" />}
-                {t("domains.badge.sendingVia", { provider: item.sendingProvider === "ses" ? "Amazon SES" : "Resend" })}
+                {t("domains.badge.sendingVia", { provider: nameOf(item.sendingProvider) })}
               </Badge>
             ) : item.sendingProvider === "none" ? (
               <Badge variant="secondary" className="gap-1 opacity-50">
@@ -252,6 +265,12 @@ export default function DomainItemCard({
               <RefreshCw className={cn("h-4 w-4", rechecking && "animate-spin")} />
               {t("domains.recheckDns")}
             </DropdownMenu.Item>
+            {!item.pendingDeletion && (incomplete || ignored) && (
+              <DropdownMenu.Item onSelect={() => onIgnoreCheck(item, !ignored)} className={menuItemClass}>
+                <EyeOff className="h-4 w-4" />
+                {ignored ? t("domains.stopIgnoringCheck") : t("domains.ignoreCheck")}
+              </DropdownMenu.Item>
+            )}
             {canSetPrimary && !item.pendingDeletion && (
               <DropdownMenu.Item
                 disabled={item.isPrimary || settingPrimary}
